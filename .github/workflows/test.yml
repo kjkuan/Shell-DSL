@@ -4,11 +4,9 @@ on: [push, pull_request]
 
 jobs:
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # Linux only for now: on macOS, libuv spawns child processes without the
+    # inherited pipe FDs that Shell::DSL's pipelines rely on.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: Raku/setup-raku@v1

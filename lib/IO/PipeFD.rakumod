@@ -17,6 +17,9 @@ sub c_pipe (CArray[int32] --> int32)         is native is symbol('pipe')  { * }
 sub c_ioctl(int32, ulong --> int32)          is native is symbol('ioctl') { * }
 sub c_strerror(int32 --> Str)                is native is symbol('strerror') { * }
 
+my class PollFD is repr('CStruct') { has int32 $.fd; has int16 $.events; has int16 $.revents }
+sub c_poll(PollFD, ulong, int32 --> int32)   is native is symbol('poll') { * }
+
 # errno is thread-local and only reachable through a function call; the name
 # of that function depends on the C library.
 sub c_errno_linux(--> Pointer[int32]) is native is symbol('__errno_location') { * }
@@ -24,6 +27,7 @@ sub c_errno_bsd  (--> Pointer[int32]) is native is symbol('__error') { * }
 
 my constant EINTR = 4;   # Same value on Linux, macOS and the BSDs.
 my constant EPIPE = 32;  # Same value on Linux, macOS and the BSDs.
+my constant POLLOUT = 0x04; my constant POLLERR = 0x08; my constant POLLHUP = 0x10;  # Ditto.
 
 sub errno(--> Int:D) {
     ($*KERNEL.name eq 'linux' ?? c_errno_linux() !! c_errno_bsd()).deref
@@ -42,6 +46,14 @@ class X::IO::BrokenPipe is X::IO::PipeError is export { }
 class X::IO::InvalidOperation is Exception is export {
     has Str $.operation = 'this operation';
     method message { "Can't do $!operation on this end of the pipe" }
+}
+
+# Whether the read end of the pipe whose write end is $fd has been closed.
+# Asking the kernel is more reliable than errno, which the runtime may have
+# overwritten by the time we can read it.
+sub reader-gone(Int:D $fd --> Bool:D) {
+    my $p = PollFD.new(:$fd, :events(POLLOUT));
+    c_poll($p, 1, 0) > 0 && so $p.revents +& (POLLERR +| POLLHUP)
 }
 
 sub fail-native(Str:D $operation) {
@@ -135,7 +147,11 @@ class IO::PipeWriteFD is IO::Handle does PipeHandle is export {
         while $left > 0 {
             my $n = c_write($!fd, $blob, $left);
             if $n < 0 {
-                next if errno() == EINTR;
+                my $errno = errno;
+                if $errno == EPIPE || reader-gone($!fd) {
+                    X::IO::BrokenPipe.new(:operation("write($!fd)"), :errno(EPIPE)).throw;
+                }
+                next if $errno == EINTR;
                 fail-native "write($!fd)";
             }
             $left -= $n;

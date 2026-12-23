@@ -13,8 +13,10 @@ be connected to form a pipeline easily.
 inheritable file descriptors, so commands spawned concurrently from other
 threads may inherit them.
 
-**Caveat:** It should work on any Unix-like system (tested on Linux). Although
-an implementation detail, this module currently depends on Bash to connect the
+**Caveat:** It works on Linux. It doesn't work on macOS yet: pipelines pass
+pipe file descriptors to child processes by inheritance, which the process
+spawning library used by Rakudo (libuv) doesn't allow there. Although an
+implementation detail, this module currently depends on Bash to connect the
 pipes and to set up user specified I/O redirections for sub processes.
 
 SYNOPSIS

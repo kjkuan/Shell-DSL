@@ -24,6 +24,8 @@ Revision history for Shell-DSL
       a file, and be the last part of a captured pipeline.
     - A PipeBlock writing to a pipe whose reader has exited is stopped with exit
       status 141, like a process killed by SIGPIPE (previously this could hang).
+      The broken pipe is detected with poll(), since errno can't be read
+      reliably through NativeCall on newer Rakudo releases.
     - An exception thrown in a PipeBlock is rethrown once the pipeline finishes.
     - &pb accepts the :bin, :enc and :chomp options of PipeBlock.new.
     - Fix: a sunk `.run` ran the command twice.
@@ -41,4 +43,5 @@ Revision history for Shell-DSL
     - Redirection targets can be IO::Path objects.
     - Internal environment variables are prefixed with SHELL_DSL_.
     - Use "raku" instead of "perl" in META6.json; replace Travis CI with
-      GitHub Actions; remove the unused pipe-exec.raku and pipe-exec.sh.
+      GitHub Actions (Linux only: macOS isn't supported, see the README);
+      remove the unused pipe-exec.raku and pipe-exec.sh.
