@@ -1,4 +1,5 @@
 # It's also possible to pipe from one command to another.
+use Shell::DSL;
 
 shell {
     # A pipe is represented with the infix operator: '|>'
@@ -27,6 +28,13 @@ shell {
     # In the block above, .lines reads from $*IN, which in turn reads
     # from the output of 'find'. The .put writes to $*OUT, which in turn writes
     # to the pipe from which 'sort' reads.
+    #
+    # &pb takes a few options:  pb(:bin, {...}) for binary I/O, pb(:enc<latin1>, {...})
+    # for another encoding, and pb(:!chomp, {...}) to keep the newlines .lines reads.
+
+    # Blocks can be piped to other blocks, and to or from files, too.
+    pb({ .put for 1..10 }) |> pb({ .put for .lines.grep(* %% 2) }) |> 'evens.txt'.IO;
+    pb({ say [+] .lines }) <| 'evens.txt'.IO;   # 30
 
     # The output of a pipeline is the standard output of the last command in
     # the pipeline, and you can capture it too:
@@ -48,7 +56,10 @@ shell {
     .find('.')
       |> pb({ .put for .lines.grep(/raku/) })
       |> .sort('-r')
-    andthen .capture ==> my $result;
+    andthen .capture ==> my $result2;
+
+    # A pipeline whose last part is a block can be captured as well:
+    my $count = (.find('.') |> pb({ put +.lines })).capture;
 
     # The status of a pipeline is that of its last command. Because the
     # following command fails, it won't say 'found'.
@@ -67,6 +78,14 @@ shell {
     # This will be successful because of the :!pipefail option to &shell
     shell :!pipefail, {
         .echo('hello world') |> .grep('raku') |> .cat;  # successful
+    }
+
+    # Like `yes | head -3` in a shell, a block that writes to a pipe nobody
+    # reads anymore is stopped, and gets the exit status 141 (128 + SIGPIPE).
+    shell :!pipefail, {
+        my $pipeline = pb({ .put for 1..∞ }) |> .head('-3');
+        $pipeline.run;              # 1 2 3
+        say $pipeline[0].rc;        # 141
     }
 }
 

@@ -1,77 +1,147 @@
+use v6.d;
 unit module IO::PipeFD;
 
+#| Minimal blocking I/O handles over raw pipe file descriptors (see `man 2 pipe`),
+#| plus a few helpers for creating and closing such descriptors.
+#|
+#| These handles are deliberately simple: they never set O_NONBLOCK, and they
+#| don't buffer anything themselves; `IO::Handle` does the decoding and line
+#| splitting on top of `READ`/`WRITE`.
+
 use NativeCall;
-use Fcntl;
 
-sub c_read(int32 $fd, Pointer $buf, size_t $count --> ssize_t) is native is symbol('read') { * }
-sub c_write(int32 $fd, Pointer $blob, size_t $count --> ssize_t) is native is symbol('write') { * }
-sub c_close(int32 --> int32) is native is symbol('close') { * }
-sub c_perror(Str) is native is symbol('perror') { * }
+sub c_read (int32, Buf,  size_t --> ssize_t) is native is symbol('read')  { * }
+sub c_write(int32, Blob, size_t --> ssize_t) is native is symbol('write') { * }
+sub c_close(int32 --> int32)                 is native is symbol('close') { * }
+sub c_pipe (CArray[int32] --> int32)         is native is symbol('pipe')  { * }
+sub c_ioctl(int32, ulong --> int32)          is native is symbol('ioctl') { * }
+sub c_strerror(int32 --> Str)                is native is symbol('strerror') { * }
 
-sub c_fcntl_void(int32 $fd, int32 $cmd --> int32) is native is symbol('fcntl') { * }
-sub c_fcntl_int(int32 $fd, int32 $cmd, int32 $arg --> int32) is native is symbol('fcntl') { * }
+# errno is thread-local and only reachable through a function call; the name
+# of that function depends on the C library.
+sub c_errno_linux(--> Pointer[int32]) is native is symbol('__errno_location') { * }
+sub c_errno_bsd  (--> Pointer[int32]) is native is symbol('__error') { * }
 
-my $ERRNO := cglobal('libc.so.6', 'errno', int32);
+my constant EINTR = 4;   # Same value on Linux, macOS and the BSDs.
+my constant EPIPE = 32;  # Same value on Linux, macOS and the BSDs.
 
-class X::IO::InvalidOperation is Exception is export {}
+sub errno(--> Int:D) {
+    ($*KERNEL.name eq 'linux' ?? c_errno_linux() !! c_errno_bsd()).deref
+}
 
-role IO::PipeFD is export {
-    has $.fd of Int is required;
-    has $!end-of-pipe of Bool = False;
+#| Thrown when a system call on a pipe descriptor fails.
+class X::IO::PipeError is Exception is export {
+    has Str $.operation is required;
+    has Int $.errno     is required;
+    method message { "$!operation failed: {c_strerror($!errno)} (errno $!errno)" }
+}
+
+#| Thrown when writing to a pipe whose read end has been closed (EPIPE).
+class X::IO::BrokenPipe is X::IO::PipeError is export { }
+
+class X::IO::InvalidOperation is Exception is export {
+    has Str $.operation = 'this operation';
+    method message { "Can't do $!operation on this end of the pipe" }
+}
+
+sub fail-native(Str:D $operation) {
+    my $errno = errno;
+    my $class = $errno == EPIPE ?? X::IO::BrokenPipe !! X::IO::PipeError;
+    $class.new(:$operation, :$errno).throw;
+}
+
+#| Create a pipe; returns its (read-fd, write-fd).
+sub make-pipe(--> List:D) is export {
+    my $fds = CArray[int32].new(0, 0);
+    c_pipe($fds) == 0 or fail-native 'pipe()';
+    ($fds[0], $fds[1])
+}
+
+#| Close a raw file descriptor.
+sub close-fd(Int:D $fd --> Nil) is export {
+    c_close($fd) == 0 or fail-native "close($fd)";
+}
+
+#| Best effort: mark a descriptor close-on-exec so that child processes
+#| spawned later don't inherit it.
+sub set-cloexec(Int:D $fd --> Nil) is export {
+    # FIOCLEX takes no argument, so it's safe to call the variadic ioctl()
+    # through a fixed-arity binding on every ABI.
+    c_ioctl($fd, $*KERNEL.name eq 'linux' ?? 0x5451 !! 0x20006601);  # FIOCLEX
+}
+
+my role PipeHandle {
+    has Int  $.fd is required;
+    has Bool $!eof    = False;
+    has Bool $!closed = False;
 
     submethod BUILD(
         Int:D :$!fd,
-        Bool :$bin, Str :$enc,
-        Bool:D :$chomp=True,
+        Bool  :$bin,
+        Str   :$enc,
+        Bool:D :$chomp = True,
         :$nl-in is raw,
-        Str :$nl-out is raw
+        Str   :$nl-out,
     ) {
         X::IO::BinaryAndEncoding.new.throw if $bin && $enc;
         self.encoding: $bin ?? Nil !! $enc // 'utf8';
-        self.chomp = $chomp;
-        self.nl-in = $nl-in if $nl-in.defined;
+        self.chomp  = $chomp;
+        self.nl-in  = $nl-in  if $nl-in.defined;
         self.nl-out = $nl-out if $nl-out.defined;
-
-        # Make sure the FD doesn't have O_NONBLOCK set.
-        my $flags = c_fcntl_void($!fd, Fcntl::F_GETFL);
-        $flags +&= +^Fcntl::O_NONBLOCK;
-        c_fcntl_int($!fd, Fcntl::F_SETFL, $flags);
     }
-    method native-descriptor { $!fd }
-    method opened(IO::Handle:D: --> Bool:D) { ! self.EOF }
-    method close(IO::Handle:D: --> Bool:D) { c_close($!fd) == 0 }
-    method open  (|)   { X::IO::InvalidOperation.new.throw }
-    method lock  (|)   { X::IO::InvalidOperation.new.throw }
-    method unlock(|)   { X::IO::InvalidOperation.new.throw }
-    method seek  (|)   { X::IO::InvalidOperation.new.throw }
-    method tell  (|)   { X::IO::InvalidOperation.new.throw }
-    method flush (|)   { X::IO::InvalidOperation.new.throw }
-    method WRITE (|)   { X::IO::InvalidOperation.new.throw }
-    method READ  (|)   { X::IO::InvalidOperation.new.throw }
-    method EOF { $!end-of-pipe }
+
+    method native-descriptor(--> Int:D) { $!fd }
+    method opened(--> Bool:D) { !$!closed }
+    method EOF(--> Bool:D)    { $!eof }
+
+    method close(--> Bool:D) {
+        return True if $!closed;
+        $!closed = True;
+        close-fd $!fd;
+        True
+    }
+
+    method open  (|) { X::IO::InvalidOperation.new(:operation<open>).throw }
+    method lock  (|) { X::IO::InvalidOperation.new(:operation<lock>).throw }
+    method unlock(|) { X::IO::InvalidOperation.new(:operation<unlock>).throw }
+    method seek  (|) { X::IO::InvalidOperation.new(:operation<seek>).throw }
+    method tell  (|) { X::IO::InvalidOperation.new(:operation<tell>).throw }
+    method flush (|) { True }  # Nothing is buffered at this level.
+    method READ  (|) { X::IO::InvalidOperation.new(:operation<READ>).throw }
+    method WRITE (|) { X::IO::InvalidOperation.new(:operation<WRITE>).throw }
 }
 
-class IO::PipeReadFD is IO::Handle does IO::PipeFD is export {
-
-    method READ(IO::Handle:D: Int:D \bytes --> Buf:D) {
+#| Read end of a pipe.
+class IO::PipeReadFD is IO::Handle does PipeHandle is export {
+    method READ(Int:D \bytes --> Buf:D) {
         my $buf = Buf.allocate(bytes);
-        my $n = c_read($!fd, nativecast(Pointer[byte], $buf), bytes);
-        if $n == -1 { c_perror("ERROR ($ERRNO) read($!fd, &ptr, {bytes})"); die }
-        $!end-of-pipe = True if $n == 0 && bytes;
-        return $buf.reallocate($n);
+        loop {
+            my $n = c_read($!fd, $buf, bytes);
+            if $n < 0 {
+                next if errno() == EINTR;
+                fail-native "read($!fd)";
+            }
+            $!eof = True if $n == 0 && bytes > 0;
+            return $buf.reallocate($n);
+        }
     }
 }
 
-class IO::PipeWriteFD is IO::Handle does IO::PipeFD is export {
-
-    method WRITE(IO::Handle:D: Blob:D \data --> Bool:D) {
-        my \bytes = data.bytes;
-        my $n = c_write($!fd, nativecast(Pointer[byte], data), bytes);
-        if $n == -1 { c_perror("ERROR ($ERRNO) write($!fd, &ptr, {bytes})"); die }
-        return $n ≠ bytes;
-        # NOTE: we consider it an error if not all bytes were written successfully.
+#| Write end of a pipe. Throws `X::IO::BrokenPipe` if the reader is gone.
+class IO::PipeWriteFD is IO::Handle does PipeHandle is export {
+    method WRITE(Blob:D \data --> True) {
+        my $left = data.bytes;
+        my $blob = data;
+        while $left > 0 {
+            my $n = c_write($!fd, $blob, $left);
+            if $n < 0 {
+                next if errno() == EINTR;
+                fail-native "write($!fd)";
+            }
+            $left -= $n;
+            $blob  = $blob.subbuf($n) if $left;
+        }
     }
 }
 
-
-# vim: syntax=raku
+# vim: syntax=raku ft=raku

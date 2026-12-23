@@ -4,14 +4,14 @@ use Shell::DSL;
 
 shell {
     my $tmpfile = "/tmp/{rand.split('.')[1]}.txt";
-    ok .touch: $tmpfile;
+    ok .touch($tmpfile);
     ok $tmpfile.IO.e;
 
     is .echo('hello'), 'hello';
     is .echo(<-n hello>), 'hello';
 
-    ok .cd: '/tmp';
-    ok .test: «-e "{$tmpfile.IO.basename}"»;
+    ok .cd('/tmp');
+    ok .test(«-e "{$tmpfile.IO.basename}"»);
 
     .echo('hello', (:w($tmpfile)));
     .echo('world', (:a($tmpfile)));
@@ -39,7 +39,7 @@ shell {
        |> pb({ $output = .get });
     is $output, "hello";
 
-    ok .cd: '/tmp';
+    ok .cd('/tmp');
     my $name = $tmpfile.IO.basename;
     for $name xx 5 Z~ 1..5 -> $file {
         .touch: $file;

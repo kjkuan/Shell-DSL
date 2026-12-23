@@ -6,13 +6,16 @@ unit module Shell::DSL;
 
 =DESCRIPTION
 C<Shell::DSL> is a module that provides a shell-like experience for running external
-commands and redirecting their I/O's. A command's standard output can be captured, and
-commands can be connected to form a pipeline easily.
+commands (without shell's interpretation) and redirecting their I/O's. A command's
+standard output can be captured, and commands (and Raku blocks) can be connected to
+form a pipeline easily.
 
-B<NOTE:> This module is not thread-safe.
+B<NOTE:> This module is not thread-safe: pipes are created as ordinary, inheritable
+file descriptors, so commands spawned concurrently from other threads may inherit them.
 
-B<Caveat:> Although an implementation detail, this module currently depends on Bash
-to connect the pipes and to set up user specified I/O redirections for sub processes.
+B<Caveat:> It should work on any Unix-like system (tested on Linux). Although an
+implementation detail, this module currently depends on Bash to connect the pipes and
+to set up user specified I/O redirections for sub processes.
 
 =SYNOPSIS
 =begin code :lang<raku>
@@ -52,71 +55,35 @@ Copyright 2020 Jack Kuan
 This library is free software; you can redistribute it and/or modify it under the Artistic License 2.0.
 =end pod
 
-
-#FIXME: This is not thread-safe. Does it need to be?
-
 #TODO:
 #  - allow redirecting from a string with <<<
-#  - allow user specified I/O redirections on PipeBlock:D
 #  - allow I/O redirection overrides when calling .run and .capture ?
 
-
-use NativeCall;
 use IO::PipeFD;
 
-#sub c_dup2(int32 $oldfd, int32 $newfd) is native is symbol('dup2') { * }
-sub c_pipe(CArray[int32] --> int32) is native is symbol('pipe') { * }
-sub c_close(int32 --> int32) is native is symbol('close') { * }
-sub c_perror(Str) is native is symbol('perror') { * }
+class Command   { ... }
+class Pipeline  { ... }
+class PipeBlock { ... }
 
-my $ERRNO := cglobal('libc.so.6', 'errno', int32);
+#| Either a `Command` or a `PipeBlock`: anything that can be part of a `Pipeline`.
+subset Pipeable of Any is export where Command|PipeBlock;
 
-
-#| Wraps a Proc::Async instance so that it can be used as an output file handle.
-#|
-class Proc::Async::SyncWriter is IO::Handle is export {
-    has $.proc of Proc::Async is required where .w;
-
-    submethod BUILD(
-        Proc::Async:D :$!proc,
-        Bool :$bin,
-        Str :$enc,
-        Str :$nl-out
-    ) {
-        X::IO::BinaryAndEncoding.new.throw if $bin && $enc;
-        self.encoding($bin ?? Nil !! $enc // 'utf8');
-        self.nl-out = $nl-out if $nl-out.defined;
-    }
-
-    method open  (|)   { X::IO::InvalidOperation.new.throw }
-    method lock  (|)   { X::IO::InvalidOperation.new.throw }
-    method unlock(|)   { X::IO::InvalidOperation.new.throw }
-    method seek  (|)   { X::IO::InvalidOperation.new.throw }
-    method tell  (|)   { X::IO::InvalidOperation.new.throw }
-    method flush (|)   { X::IO::InvalidOperation.new.throw }
-    method READ  (|)   { X::IO::InvalidOperation.new.throw }
-
-    method WRITE(IO::Handle:D: Blob:D \data --> Bool:D) {
-        try await $!proc.write(data);
-        return $! ?? False !! True;
-    }
-    method close(--> Bool:D)    { $!proc.close-stdin }
-    method ready(--> Promise:D) { $!proc.ready }
-    method opened(--> Bool:D)   { so await self.ready }
-}
-
-
-class Command { ... }
-class Pipeline { ... }
-
+#| Thrown when a `Command` (or `Pipeline`) that is sunk or captured fails.
 class CommandError is Exception is export {
-    has $.command of Command;
+    has Pipeable $.command;
     method message {
         "Command: {$!command.raku} failed with exit code {
-            $!command ~~ Pipeline:D ?? $!command[*]».rc.raku !! $!command.rc
+            $!command ~~ Pipeline:D ?? $!command.parts».rc.raku !! $!command.rc
         }";
     }
 }
+
+# The status a process killed by SIGPIPE would have. A PipeBlock that tries to
+# write to a pipe whose reader has gone away gets this as its exit status.
+my constant SIGPIPE-STATUS = 128 + 13;
+
+# Environment variables used to pass instructions to cmd-exec.sh.
+my constant WRAPPER-VARS = <SHELL_DSL_STDIN SHELL_DSL_STDOUT SHELL_DSL_CLOSE SHELL_DSL_REDIRECTS>;
 
 #| A `Command:D` captures all the info (path, arguments, environment variables..., etc.)
 #| needed to execute an external command. A command's PID and exit status are also
@@ -133,51 +100,34 @@ class CommandError is Exception is export {
 #| 6. By evaluating a `Command:D` in a numeric context.
 #|
 class Command does Callable is export {
-    has $.path of Str:D is required;  #= Path to the external command.
-    has @.args of Str:D = ();         #= Arguments to be passed to the command.
-    has %.envs is Map is required;    #= Environment variables for the command.
-    has $.dir  of IO::Path = $*CWD;   #= Directory from which to execute the command from.
-    has @.redirects of Pair:D;
+    has Str:D $.path is required;  #= Path to the external command.
+    has Str:D @.args;              #= Arguments to be passed to the command.
+    has       %.envs is Map;       #= Environment variables for the command.
+    has IO::Path $.dir;            #= Directory from which to execute the command.
+    has Pair:D   @.redirects;
     #= I/O redirection spec, which is a list of `Pair`s, each denotes a redirection.
 
-    has $!rc  of Int;  # Exit code combined with signal number of the last run.
-    has $.pid of Int;  # Process ID of the last run.
+    has Int $!rc;                  # Exit code (or 128 + signal number) of the run.
+    has Int $.pid;                 # Process ID of the run.
+    has Pipeline $.pipeline;       #= The Pipeline instance this command is part of.
+    has Proc::Async $!proc;
 
-    has $.pipeline of Pipeline;       #= The Pipeline instance this command is part of.
-    has $!async-proc of Proc::Async;
-
-    method new(*@ (Str:D $path, *@args), :@redirects=()) {
-        self.bless(:$path, :@args, :@redirects)
-    }
-    submethod BUILD(:$!path, :@args, :@!redirects) {
-        @!args = @args».Str;
-        %!envs := %*ENV.Map;
+    method new(*@ (Str:D() $path, *@args), :@redirects = (), :%envs = %*ENV, :$dir = $*CWD) {
+        self.bless(:$path, :args(@args».Str), :@redirects, :envs(%envs.Map), :dir($dir.IO));
     }
 
-    method !rc is rw { $!rc }
-    method !pid is rw { $!pid }
-    method !async-proc is rw { $!async-proc }
-    method !pipeline is rw { $!pipeline }
+    method !reset(--> Nil) { $!rc = Int; $!pid = Int; $!pipeline = Pipeline; $!proc = Proc::Async }
     method clone(*%_ --> Command:D) {
         my $clone := callwith(|%_);
-        $clone!rc = Nil;
-        $clone!pid = Nil;
-        $clone!pipeline = Nil;
-        $clone!async-proc = Nil;
-        return $clone;
+        $clone!reset;
+        $clone
     }
 
-    method gist(--> Str:D) { self.defined ?? "$!path @!args[*]" !! nextsame }
+    method gist(--> Str:D) { self.defined ?? ($!path, |@!args).join(' ') !! nextsame }
     method raku(--> Str:D) { self.defined ?? 'Command.new' ~ ($!path, |@!args).raku !! self.^name }
 
-    method args { return @!args.List }
-    method redirects { return @!redirects.List }
-
-    method !track-last-status(Proc:D $proc) {
-        $!pid = $proc.pid;
-        $!rc = $proc.exitcode;
-        $!rc += $proc.signal + 128 if $proc.signal;
-    }
+    method args      { @!args.List }
+    method redirects { @!redirects.List }
 
     #| The exit status of the command's last execution.
     #| Greater than 128 means it's been killed by a signal, whose number you can get
@@ -188,513 +138,488 @@ class Command does Callable is export {
 
     #| Run the command and wait for it to exit.
     method run(--> Command:D) {
-        die "Invalid operation! Instead, run the pipeline the command is part of." if defined $!pipeline;
-        my $proc = await Proc::Async.new(
-            @!redirects ?? %?RESOURCES<cmd-exec.sh>.absolute.IO !! Empty,
-            $!path, @!args
-        ).start(
-            :ENV(%!envs, @!redirects ?? REDIRECTS => ~translate-redirects(@!redirects) !! Empty),
-            :cwd($!dir)
-        );
-        self!track-last-status($proc);
-        return self;
+        die "Invalid operation! Instead, run the pipeline the command is part of." with $!pipeline;
+        run-parts(self);
+        self
     }
 
-    #| Run the command and return captured STDOUT (text).
-    method capture(
-        Bool:D :$chomp=True,
-        Bool:D :$check=True,
-        Str:D :$encoding='utf8',
-        --> Str:D
-    ) {
-        die "Operation not allowed! Instead, capture the pipeline the command is part of." if defined $!pipeline;
-        my $proc = Proc::Async.new(
-            @!redirects ??  %?RESOURCES<cmd-exec.sh>.absolute.IO !! Empty,
-            $!path, @!args,
-            :enc($encoding)
-        );
-        my @blobs;
-        $proc.stdout(:bin).tap: { @blobs.push: $_ };
-        $proc = await $proc.start(
-            :ENV(%!envs, @!redirects ?? REDIRECTS => ~translate-redirects(@!redirects) !! Empty),
-            :cwd($!dir)
-        );
-        my $output = Blob[byte].new(@blobs».list.flat).decode($encoding);
-        self!track-last-status($proc);
-        CommandError.new(:command(self)).throw if $check && $!rc ≠ 0;
-        return $chomp ?? $output.chomp !! $output;
+    #| Run the command and return its captured STDOUT (text).
+    method capture(Bool:D :$chomp = True, Bool:D :$check = True, Str:D :$encoding = 'utf8' --> Str:D) {
+        die "Invalid operation! Instead, capture the pipeline the command is part of." with $!pipeline;
+        capture-parts(self, self, :$chomp, :$check, :$encoding);
     }
 
     #| Same as `capture`.
-    method CALL-ME(Callable:D: |c) { self.capture(|c) }
+    method CALL-ME(|c) { self.capture(|c) }
 
     #| Same as `capture`, except you can't pass arguments to it.
     method Str(Command:D: --> Str:D) { self.capture }
 
     #| Run the command if not already run, wait for it to exit, and return True if
     #| its exit status is successful; return False otherwise.
-    method Bool(--> Bool:D) {
-        my $self = self.run if not $!rc.DEFINITE;
-        return ! $!rc;
+    method Bool(Command:D: --> Bool:D) {
+        my $ = self.run unless self.started;
+        self.rc == 0
     }
 
     #| Run the command if not already run, wait for it to exit, and return its exit status.
-    method Numeric(--> Int:D) {
-        my $self = self.run if not $!rc.DEFINITE;
-        return $!rc;
+    method Numeric(Command:D: --> Int:D) {
+        my $ = self.run unless self.started;
+        self.rc
     }
 
     #| Run the command if not already run. Throws a `CommandError` exception if the command failed.
     method sink(--> Nil) {
-        my $self = self.run if not self.started;
-        CommandError.new(:command(self)).throw if !self;
+        return unless self.DEFINITE;
+        my $ = self.run unless self.started;
+        CommandError.new(:command(self)).throw unless self.Bool;
     }
 
-## --- Currently these are used by Pipeline to set up I/O redirections
-##     and to start the command asynchronously.
-##
-## These methods should be considered "protected" rather than public.
-##
-## Even though it's possible to declare 'trusts Pipeline;' and
-## make these private but accessible to Pipeline, it seems to be more
-## trouble than its worth.
+## --- Used by Pipeline and run-parts; consider these "protected" rather than public.
 
     # Protected implementation detail; do not use.
     method add-to-pipeline(Pipeline:D $p --> Nil) { $!pipeline = $p }
 
     # Protected implementation detail; do not use.
-    method async-proc(IO::Path $wrapper?, *%opts --> Proc::Async:D){
-        return $!async-proc // do {
-            my @cmd = $wrapper || (@!redirects ?? %?RESOURCES<cmd-exec.sh>.absolute.IO !! Empty);
-            @cmd.append: $!path, |@!args;
-            $!async-proc = Proc::Async.new(@cmd, |%opts);
+    # Spawn the command with its stdin / stdout connected to the given FDs, and
+    # return a promise that's kept once the command exits.
+    method spawn(Int :$stdin, Int :$stdout, :@close --> Promise:D) {
+        my %env = %!envs;
+        %env{WRAPPER-VARS}:delete;  # In case we are run by Shell::DSL ourselves.
+        %env<SHELL_DSL_STDIN>     = $stdin  with $stdin;
+        %env<SHELL_DSL_STDOUT>    = $stdout with $stdout;
+        %env<SHELL_DSL_CLOSE>     = @close.join(' ') if @close;
+        %env<SHELL_DSL_REDIRECTS> = translate-redirects(@!redirects) if @!redirects;
+
+        # The bash wrapper is only needed when there's I/O to set up.
+        my $wrap = $stdin.defined || $stdout.defined || @close || @!redirects;
+        $!proc = Proc::Async.new(|($wrap ?? ('bash', cmd-exec()) !! Empty), $!path, |@!args);
+        my $done = $!proc.start(:ENV(%env), :cwd($!dir));
+        $done.then: -> $p {
+            if $p.status ~~ Kept {
+                my $proc = $p.result;
+                $!pid = $proc.pid;
+                $!rc  = $proc.signal ?? 128 + $proc.signal !! $proc.exitcode;
+            } else {
+                $!rc = 127;  # Failed to spawn.
+            }
         }
     }
 
     # Protected implementation detail; do not use.
-    method stdout(:$bin --> Proc::Async::Pipe:D) { self.async-proc.stdout(:$bin) }
+    method ready(--> Promise:D) { $!proc.ready }
 
     # Protected implementation detail; do not use.
-    method start(Hash() :$ENV is raw = {}, *%opts --> Promise:D) {
-        start {
-            my $proc = await self.async-proc.start(
-                :cwd($!dir), |%opts,
-                :ENV(%!envs, $ENV, @!redirects ?? REDIRECTS => ~translate-redirects(@!redirects) !! Empty),
-            );
-            self!track-last-status($proc);
-        }
-    }
-
-    # Protected implementation detail; do not use.
-    method started(-->Bool:D) { so ($!async-proc && $!async-proc.started) }
+    method started(--> Bool:D) { $!proc.defined }
 ## ---------------------------------------------------------------------------
 }
 
-class PipeBlock { ... }
-subset Pipeable of Any is export where Command|PipeBlock;
-#FIXME: Should Pipeable be a role instead?
-
-#| A `Pipeline` is a `Command` made up of a sequence of `Command`'s connected
-#| via pipes (see `man 2 pipe`).
+#| A `Pipeline` is a `Command` made up of a sequence of `Command`s and `PipeBlock`s
+#| connected via pipes (see `man 2 pipe`).
 #|
 class Pipeline is Command does Positional is export {
-    has @!parts is required of Pipeable:D handles('elems', 'AT-POS', 'EXISTS-POS');
-    has @!output;  # pipeline output
+    has Pipeable:D @!parts handles <elems AT-POS EXISTS-POS>;
 
     #| You should create a `Pipeline:D` via the `|>` operator instead of calling `.new`.
-    method new(*@parts where { $_ > 1 && $_.all ~~ Pipeable:D }) {
+    method new(*@operands) {
+        # (a |> b) |> c  is the same as  a |> b |> c
+        my @parts = @operands.map: { $_ ~~ Pipeline:D ?? |.parts !! $_ };
+        die "A pipeline needs at least two parts." if @parts < 2;
         for @parts {
-            .started && die "Command: {$_} has been run! It can't be part of a pipeline.";
+            die "Not a Command or PipeBlock: {.raku}" unless $_ ~~ Pipeable:D;
+            die "{.gist} has been run! It can't be part of a pipeline." if .started;
         }
         self.bless(:path<pipeline>, :@parts);
     }
 
     submethod BUILD(:@!parts) { .add-to-pipeline(self) for @!parts }
 
-    #FIXME: not sure how cloning a PipeBlock would work
-    method clone(*%_ --> Pipeline:D) { nextwith(:parts(@!parts».clone), |%_) }
+    method clone(*%_ --> Pipeline:D) {
+        my $clone := callwith(|%_);
+        $clone!adopt(@!parts».clone);
+        $clone
+    }
+    method !adopt(@parts) { @!parts = @parts; .add-to-pipeline(self) for @!parts }
+
+    #| The `Command`s and `PipeBlock`s that make up the pipeline.
+    method parts(--> List:D) { @!parts.List }
 
     method gist(--> Str:D) { self.defined ?? @!parts».gist.join(' |> ') !! nextsame }
     method raku(--> Str:D) { self.defined ?? @!parts».raku.join(' |> ') !! self.^name }
 
     #| Run the pipeline and wait for it to exit.
-    method run(Bool :$capture, Bool :$merge --> Command:D) {
-        if $capture && @!parts[*-1] !~~ Command:D {
-            die "Capturing a pipeline whose last command is a PipeBlock is not supported, yet.";
-        }
-        # Turn "{ c1 } | c2 | c3 | c4 | { c5 }" into:  [c1, [c2, c3, c4], c5]
-        # where "{ c1 }" and "{ c5 }" are PipeBlock's and c2, c3, and c4 are Command's.
-        #
-        # We call [c2, c3, c4] an external segment of the pipeline because it's
-        # the part of the pipeline where data flow externally between the commands.
-        #
-        my (@pipeline, Command:D @external);
-
-        my %external{Command:D} of Bool:D;        # when command is part of an external segment
-        my %writeable{Command:D} of PipeBlock:D;  # when block needs to write to the command
-        my %readable{Command:D} of PipeBlock:D;   # when block needs to read from the command
-
-        my $p2-index = 1;
-        # Given iterations of $p1 and $p2 below, e.g., 0,1  1,2  2,3  3,4  4,5
-        # $p2-index goes like: 1 2 3 4 5
-
-        for @!parts.rotor(2 => -1) -> ($p1, $p2) {
-            given $p1, $p2 {
-                when Command, Command {
-                    # if at the start of an external segment
-                    @external.push: $p1 if not @external;
-                    @external.push: $p2;
-                    %external{$p1} = True;
-                    %external{$p2} = True;
-                }
-                when Command, PipeBlock {
-                    # if at the end of an external segment
-                    if @external {
-                        @pipeline.push: @external.clone;
-                        @external = [];
-                    } else {
-                        @pipeline.push: $p1 if !@pipeline || @pipeline[*-1] !=== $p1;
-                    }
-                    @pipeline.push: $p2;
-                    %readable{$p1} = $p2;
-                }
-                when PipeBlock, Command {
-                    @pipeline.push: $p1 if !@pipeline || @pipeline[*-1] !=== $p1;
-                    @pipeline.push: $p2 if @!parts[$p2-index+1] !~~ Command;
-                    %writeable{$p2} = $p1;
-                }
-                when PipeBlock, PipeBlock {
-                    !!!  #FIXME: Allowing this would be interesting but not high priority right now.
-                }
-            }
-            ++$p2-index;
-        }
-        @pipeline.push: @external if @external;
-
-        my $pipe-exec = %?RESOURCES<pipe-exec.sh>.absolute.IO;
-
-        for @!parts.grep: Command:D -> $cmd {
-            # Create Proc::Async for each Command object
-            $cmd.async-proc(
-                # Those that are part of an external segment will be run with the
-                # $pipe-exec wrapper to set up the I/O redirections with the pipes.
-                | (%external{$cmd} ?? $pipe-exec !! Empty),
-                :w(%writeable{$cmd}.defined)
-            );
-            # Set up I/O redirections for the PipeBlock connected to this Command
-            .bind-stdin($cmd.stdout) with %readable{$cmd};  # Command | { ... }
-            with %writeable{$cmd} {                         # { ... } | Command
-                my $out = Proc::Async::SyncWriter.new(:proc($cmd.async-proc));
-                .bind-stdout($out);
-            }
-        }
-        if $capture {
-            # if capturing the pipeline then save the last command's stdout for reading later.
-            @!output = [];
-            if $merge {
-                @!parts[*-1].stdout(:bin).tap: -> $blob { @!output.push: $blob };
-            } else {
-                @!parts[*-1].async-proc.Supply(:bin).tap: -> $blob { @!output.push: $blob };
-            }
-        }
-        my @promises;
-        for @pipeline {
-            when Array:D { @promises.append: run-pipeline($_) }
-            default      { @promises.push: .start             }
-        }
-        await @promises;
-        return self;
+    method run(--> Pipeline:D) {
+        run-parts(|@!parts);
+        self
     }
 
     #| Run the pipeline, wait for it to exit and capture its STDOUT, which is
-    #| that of the last command in the pipeline.
-    method capture(
-        Bool:D :$chomp=True,
-        Bool:D :$check=True,
-        Str:D :$encoding='utf8',
-        --> Str:D
-    ) {
-        self.run(:capture);
-        my $output = Blob[byte].new(@!output».list.flat).decode($encoding);
-        @!output = [];
-        return $chomp ?? $output.chomp !! $output;
+    #| that of the last part of the pipeline.
+    method capture(Bool:D :$chomp = True, Bool:D :$check = True, Str:D :$encoding = 'utf8' --> Str:D) {
+        capture-parts(self, |@!parts, :$chomp, :$check, :$encoding);
     }
 
-    # Return the exit status of the pipeline, which is that of the last command in the pipeline.
-    method rc(--> Int:D) { return @!parts[*-1].rc }
+    #| The exit status of the pipeline, which is that of its last part.
+    method rc(--> Int:D) { @!parts[*-1].rc }
 
     #| Run the pipeline if not already run, wait for it to exit, and return
     #| `True` if the execution is successful; return `False` otherwise.
     #|
     #| When the `:pipefail` option of `&shell` is `True` (the default), a
-    #| pipeline execution is successful only if ALL commands in the pipeline
+    #| pipeline execution is successful only if ALL parts of the pipeline
     #| exit with a `0` status code.
     #|
     #| When `:pipefail` is `False`, a pipeline execution is successful as long
-    #| as the exit status of the last command in the pipeline is 0.
-    method Bool(--> Bool:D) {
-        my $self = self.run if not self.started;
-        if $*PIPEFAIL // True {
-            return @!parts».Bool.all.so;
-        } else {
-            return ! self.rc;
-        }
+    #| as the exit status of the last part of the pipeline is 0.
+    method Bool(Pipeline:D: --> Bool:D) {
+        my $ = self.run unless self.started;
+        ($*PIPEFAIL // True) ?? ?(@!parts.map(*.rc).all == 0) !! self.rc == 0
     }
 
     #| Run the pipeline if not already run, wait for it to exit, and return its
-    #| exit status, which is that of the last command in the pipeline.
-    method Numeric(--> Int:D) {
-        my $self = self.run if not self.started;
-        return @!parts[*-1].Numeric;
+    #| exit status, which is that of its last part.
+    method Numeric(Pipeline:D: --> Int:D) {
+        my $ = self.run unless self.started;
+        self.rc
     }
 
-# #FIXME: These should match parent Command class's method signatures.
-# However, currently doing Pipeline:D |> Command:D probably won't work.
-#
     # Protected implementation detail; do not use.
-    method async-proc(--> Proc::Async:D) { @!parts[0].async-proc }
-
-    # Protected implementation detail; do not use.
-    method stdout(:$bin --> Proc::Async::Pipe:D) { @!parts[*-1].stdout(:$bin) }
-
-    # Protected implementation detail; do not use.
-    method start(--> Promise:D) { start self.run }
-
-    # Protected implementation detail; do not use.
-    method started(--> Bool:D) { @!parts».started.any.so }
-## ----------------------------------------------------------------------
+    method started(--> Bool:D) { so @!parts».started.any }
 }
 
-#| A block or callable that can be used in a `Pipeline` as a filter.
+#| A block or callable that can be used in a `Pipeline` as a filter. Inside
+#| the block, `$*IN` reads from the previous part of the pipeline, and `$*OUT`
+#| writes to the next part. `$*IN` is also passed to the block as its argument,
+#| so `.lines`, `.get`, `.slurp` ... etc. read from it.
 class PipeBlock is export {
-    has &.block;
-    has $.input;
-    has $.output;
-    has $.pipeline of Pipeline;
-    has $!promise of Promise;
-
-    has $.encoding of Str;
-    has $.chomp of Bool;
-#    has @.redirects of Pair:D;
+    has &.block is required;
+    has Str  $.encoding;           #= Encoding for $*IN and $*OUT; undefined means binary.
+    has Bool $.chomp;              #= Whether `$*IN` chomps the lines it reads.
+    has Pipeline $.pipeline;       #= The Pipeline instance this block is part of.
+    has Promise  $!promise;
+    has          $!result;
+    has Int      $!rc;
 
     #| You should create a `PipeBlock:D` by calling the `&pb` sub with a `Block`.
-    method new(&block, Bool :$bin, Str :$enc, Bool:D :$chomp=True) {
-        self.bless(:&block, :$bin, :$enc, :$chomp);
-    }
-
-    submethod BUILD(:&!block, Bool :$bin, Str :$enc, Bool:D :$!chomp) {
+    method new(&block, Bool :$bin, Str :$enc, Bool:D :$chomp = True) {
         X::IO::BinaryAndEncoding.new.throw if $bin && $enc;
-        $!encoding = $bin ?? Nil !! $enc // 'utf8';
+        self.bless(:&block, :encoding($bin ?? Str !! $enc // 'utf8'), :$chomp);
     }
 
-#    method redirects { @!redirects.List }
-#    method !input is rw { $!input }
-#    method !output is rw { $!output }
-#    method !pipeline is rw { $!pipeline }
-#    method !promise is rw { $!promise }
-#    method clone(*%_) {
-#        my $clone = callwith(|%_);
-#        $clone!input = Nil;
-#        $clone!output  = Nil;
-#        $clone!pipeline = Nil;
-#        $clone!promise = Nil;
-#        return $clone;
-#    }
+    method clone(*%_ --> PipeBlock:D) {
+        my $clone := callwith(|%_);
+        $clone!reset;
+        $clone
+    }
+    method !reset(--> Nil) { $!pipeline = Pipeline; $!promise = Promise; $!result = Nil; $!rc = Int }
 
-    method raku { 'pb { … }' }
+    method gist(--> Str:D) { self.defined ?? 'pb { … }' !! nextsame }
+    method raku(--> Str:D) { self.defined ?? 'pb { … }' !! self.^name }
+
+    #| Run the block by itself (not as part of a pipeline) and wait for it to finish.
+    method run(--> PipeBlock:D) {
+        die "Invalid operation! Instead, run the pipeline the block is part of." with $!pipeline;
+        run-parts(self);
+        self
+    }
+
+    #| Run the block by itself (not as part of a pipeline) and return its captured STDOUT.
+    method capture(Bool:D :$chomp = True, Bool:D :$check = True, Str:D :$encoding = 'utf8' --> Str:D) {
+        die "Invalid operation! Instead, capture the pipeline the block is part of." with $!pipeline;
+        capture-parts(self, self, :$chomp, :$check, :$encoding);
+    }
+
+    #| The value returned by the block.
+    method result { await $!promise if $!promise; $!result }
+
+    #| 0 if the block ran successfully; 141 (128 + SIGPIPE) if it stopped because
+    #| it wrote to a pipe that nobody reads anymore; 1 if it threw an exception.
+    method rc(--> Int:D) {
+        $!rc // fail "No exit code; the block has not yet been run!";
+    }
+
+    method Bool(PipeBlock:D: --> Bool:D) {
+        my $ = self.run unless self.started;
+        self.rc == 0
+    }
+    method Numeric(PipeBlock:D: --> Int:D) {
+        my $ = self.run unless self.started;
+        self.rc
+    }
+    method sink(--> Nil) {
+        return unless self.DEFINITE;
+        my $ = self.run unless self.started;
+    }
+
+## --- Used by Pipeline and run-parts; consider these "protected" rather than public.
 
     # Protected implementation detail; do not use.
     method add-to-pipeline(Pipeline:D $p --> Nil) { $!pipeline = $p }
 
     # Protected implementation detail; do not use.
-    method bind-stdin(Proc::Async::Pipe:D $p) { $!input = $p } #= to read from it in the block
-
-    # Protected implementation detail; do not use.
-    method bind-stdout(IO::Handle:D $out) { $!output = $out }  #= to write to it in the block
-
-    method start(--> Promise:D) {
-        my \STDIN = $*IN;
-        my \STDOUT = $*OUT;
-        my $*SELF := self;
-        $!promise = start sub {
-            my $*IN = STDIN;
-            with $!input {
-                my $fd = await $!input.native-descriptor;
-                $*IN = IO::PipeReadFD.new(fd => $fd, :$!chomp, :enc($!encoding));
+    # Run the block in another thread, with $*IN / $*OUT bound to the given pipe
+    # FDs (or inherited from the caller if not given), which will be closed once
+    # the block finishes.
+    method spawn(Int :$stdin, Int :$stdout --> Promise:D) {
+        my $caller-in  = $*IN;
+        my $caller-out = $*OUT;
+        my %enc = $!encoding.defined ?? (:enc($!encoding)) !! (:bin);
+        my &block = &!block;
+        $!promise = start {
+            my $*IN  = $stdin.defined
+                ?? IO::PipeReadFD.new(:fd($stdin), :$!chomp, |%enc) !! $caller-in;
+            my $*OUT = $stdout.defined
+                ?? IO::PipeWriteFD.new(:fd($stdout), |%enc) !! $caller-out;
+            {
+                # Closing the pipes is what lets the neighbouring parts of the
+                # pipeline see EOF (or SIGPIPE), so make sure it always happens.
+                LEAVE {
+                    $*IN.close  if $stdin.defined;
+                    $*OUT.close if $stdout.defined;
+                }
+                CATCH {
+                    # Like a process being killed by SIGPIPE: the reader is gone,
+                    # so whatever else we'd have written doesn't matter.
+                    when X::IO::BrokenPipe { $!rc = SIGPIPE-STATUS }
+                    default { $!rc = 1; .rethrow }
+                }
+                $!result = &block.count ?? block($*IN) !! block();
+                $!rc = 0;
             }
-            my $*OUT = STDOUT;
-            with $!output {
-                await $!output.ready if $!output ~~ Proc::Async::SyncWriter:D;
-                $!output.encoding($!encoding);
-                $*OUT = $!output;
-            }
-            my $result = try &!block($*IN);
-            $result = Failure.new: $! if $!;
-
-            $*IN.close if defined $!input;
-            $*OUT.close if defined $!output;
-
-            return $result;
-        }();
-    }
-    method run(--> PipeBlock:D) {
-        die "Invalid operation! Instead, run the pipeline the block is part of." if defined $!pipeline;
-        await self.start;
-        return self;
+        }
     }
 
     # Protected implementation detail; do not use.
     method started(--> Bool:D) { $!promise.defined }
-
-    method result { await $!promise }
-    method rc(--> 0)                   { await $!promise }
-    method Bool(PipeBlock:D: --> True) { await $!promise }
-    method Numeric(PipeBlock:D: --> 0) { await $!promise }
 }
 
-# Set up the pipes of the Command's connected via a Pipeline.
-#
-# The commands are started asynchronously (via Proc::Async) with the
-# pipe file descriptors passed over to the sub-processes via an
-# environment variable. However, the commands are not run directly by
-# Proc::Async, but rather via a wrapper script that knows about the
-# file descriptor environment variable, and sets up the I/O redirections
-# to form the pipeline before exec'ing the actual command.
-#
-sub run-pipeline(Command:D @commands where * > 1) {
-    my @pipes;
-    my $pipe-fds = [];
-    for ^(@commands - 1) -> $i {
-        @pipes[$i] := CArray[int32].new(0, 0);
-        c_pipe(@pipes[$i]) == 0 or { c_perror "ERROR ($ERRNO) pipe()"; die }
-        $pipe-fds.push: @pipes[$i].join(',');
-    }
-    $pipe-fds = $pipe-fds.join(' ');
 
-    my @promises;
-    for @commands.kv -> $i, $cmd {
-        @promises.push: $cmd.start(
-            :ENV(CMD_INDEX => $i,
-                 PIPE_FDS  => $pipe-fds,
-                 REDIRECTS => ~translate-redirects($cmd.redirects),
-             )
-        );
-    }
-    await do .async-proc.ready for @commands;
+# Run the given parts (Commands and PipeBlocks) connected via pipes: each
+# part's stdout is connected to the next part's stdin with an OS pipe. The
+# first part reads from our stdin and the last part writes to our stdout.
+#
+# Commands are run via a small bash wrapper (cmd-exec.sh), which knows how to
+# take the pipe FDs we pass it via environment variables, set up the I/O
+# redirections, and then exec the real command. PipeBlocks read from / write
+# to the pipe FDs directly, in a thread of their own.
+#
+sub run-parts(*@parts --> Nil) {
+    my @pipes = (make-pipe() for 1 ..^ @parts);  # @pipes[$i] connects @parts[$i] to @parts[$i+1]
+    my @all-fds = @pipes.map(*.Slip);
+    my sub stdin-of($i)  { $i > 0      ?? @pipes[$i - 1][0] !! Int }
+    my sub stdout-of($i) { $i < @pipes ?? @pipes[$i][1]     !! Int }
 
-    # close the pipes
-    for ^@pipes X 0,1 -> (\i, \j) {
-        my $fd := @pipes[i][j];
-        c_close($fd) == 0 or { c_perror "ERROR ($ERRNO): close($fd)"; die }
+    # The FDs used in this process by PipeBlocks shouldn't leak to any child.
+    for @parts.kv -> $i, $part {
+        next unless $part ~~ PipeBlock;
+        set-cloexec($_) for (stdin-of($i), stdout-of($i)).grep(*.defined);
     }
-    return @promises;
+
+    # Start the commands first, then close their ends of the pipes in this
+    # process (otherwise they'd never see EOF), and only then start the blocks,
+    # so that commands run *by* the blocks don't inherit those FDs.
+    my @done;
+    my @cmd-fds;
+    {
+        LEAVE close-fd($_) for @cmd-fds;  # Even if spawning fails.
+        for @parts.kv -> $i, $part {
+            next unless $part ~~ Command;
+            @cmd-fds.append: (stdin-of($i), stdout-of($i)).grep(*.defined);
+            @done.push: $part.spawn(:stdin(stdin-of($i)), :stdout(stdout-of($i)), :close(@all-fds));
+        }
+        await @parts.grep(Command)».ready;
+    }
+    for @parts.kv -> $i, $part {
+        next unless $part ~~ PipeBlock;
+        @done.push: $part.spawn(:stdin(stdin-of($i)), :stdout(stdout-of($i)));
+    }
+
+    # Wait for everything to finish before reporting any error, so that we
+    # don't leave anything running behind.
+    await Promise.allof(@done);
+    for @done.grep({ .status ~~ Broken }) -> $p {
+        $p.cause.rethrow;
+    }
 }
 
+# Run the parts with an extra block at the end that collects the output.
+sub capture-parts($what, *@parts, :$chomp, :$check, :$encoding --> Str:D) {
+    my $output = Buf.new;
+    my $collector = PipeBlock.new(:bin, { while .read -> $chunk { $output.append: $chunk } });
+    run-parts(|@parts, $collector);
+    CommandError.new(:command($what)).throw if $check && !$what.Bool;
+    my $text = $output.decode($encoding);
+    $chomp ?? $text.chomp !! $text
+}
+
+# A block that copies its stdin to a file.
+sub file-writer(IO::Path:D $path, Bool :$append --> PipeBlock:D) {
+    PipeBlock.new: :bin, {
+        my $fh = $path.open(:bin, |($append ?? :a !! :w));
+        LEAVE $fh.close;
+        while .read -> $buf { $fh.write: $buf }
+    }
+}
+
+# A block that copies a file to its stdout.
+sub file-reader(IO::Path:D $path --> PipeBlock:D) {
+    PipeBlock.new: :bin, {
+        my $fh = $path.open(:r, :bin);
+        LEAVE $fh.close;
+        while $fh.read -> $buf { $*OUT.write: $buf }
+    }
+}
+
+sub cmd-exec(--> Str:D) {
+    state $path = ~%?RESOURCES<cmd-exec.sh>.IO.absolute;
+}
 
 sub sh-quote(Str() $s --> Str:D) {
-    "'{$s.subst("'", Q/'\''/)}'"
+    "'{$s.subst("'", Q/'\''/, :g)}'"
 }
 
-# Translate Shell:DSL's Command redirect notation to Bash's notation.
-sub translate-redirects(@redirects) {
-    my %redir-map = (
-        w => '>' ,
-        a => '>>',
-        r => '<'
-    );
-    my @shell-redirects;
-    for @redirects -> $spec (:$key is copy, :$value is copy) {
-        my $match = $key ~~ (/^(w|a|r|to)(\d+)?$/);
-        die "Invalid I/O redirection spec: {$spec.raku}" if !$match;
-
-        my $fd;
-        # Handle shortcut notation for pairs like, :2to1 (to1 => 2)
-        if $key.starts-with('to') {
-            $key = 'w';
-            $fd = $value;
-            $value = $match[1] // 1;
-        } else { # $key is w|a|r
-            $key = $match[0];
-            $fd = $match[1] // ($key eq 'r' ?? 0 !! 1);
+#| Translate a `Command`'s redirect notation to Bash's notation:
+#|
+#|   :w<file>  ⇒  >file       :w2<file>  ⇒  2>file      :w2(1)  ⇒  2>&1
+#|   :a<file>  ⇒  >>file      :a2<file>  ⇒  2>>file
+#|   :r<file>  ⇒  <file       :r3<file>  ⇒  3<file      :r(3)   ⇒  0<&3
+#|   :2to1     ⇒  2>&1        :2to      ⇒  2>&1
+#|
+#| A `Str` or `IO::Path` value is a file; an `Int` value is a file descriptor.
+sub translate-redirects(@redirects --> Str:D) {
+    my %ops = w => '>', a => '>>', r => '<';
+    @redirects.map(-> $spec {
+        my $match = $spec ~~ Pair:D && $spec.key ~~ /^ (w|a|r|to) (\d*) $/
+            or die "Invalid I/O redirection spec: {$spec.raku}";
+        my ($kind, $n, $value) = ~$match[0], ~$match[1], $spec.value;
+        if $kind eq 'to' {
+            die "Invalid I/O redirection spec: {$spec.raku}" unless $value ~~ Int:D;
+            "{+$value}>&{$n || 1}"
+        } else {
+            my $fd = $n || ($kind eq 'r' ?? 0 !! 1);
+            if $value ~~ Str:D | IO::Path:D {
+                $fd ~ %ops{$kind} ~ sh-quote(~$value)
+            } elsif $value ~~ Int:D && $kind ne 'a' {
+                $fd ~ %ops{$kind} ~ '&' ~ +$value
+            } else {
+                die "Invalid I/O redirection spec: {$spec.raku}"
+            }
         }
-        my $op = %redir-map{$key} // fail;
-        my $quoted-value = sh-quote $value;
-        @shell-redirects.push: $value ~~ Str ?? "$fd$op$quoted-value" !! "$fd$op&$quoted-value";
-    }
-    return @shell-redirects;
+    }).join(' ')
 }
 
 
+# The object passed to the block of `&shell`. Any method call on it that's
+# not one of its own creates a `Command`; e.g., `.ls('-l')` creates a
+# `Command` that runs `ls -l`.
 class CommandShell is Mu is export {
     # We inherit from Mu rather than the implicit Any so that more method names are
     # available via the FALLBACK mechanism. Particularly, 'grep' can be fallback on.
 
-    has $.dir of IO::Path:D = $*CWD;
-    has %.env of Str:D      = %*ENV;
+    has IO::Path $.dir;  #= Directory commands are run from.
+    has Str:D    %.env;  #= Environment variables for commands.
 
-    submethod BUILD(:$dir, :$env) {
-        $!dir = $dir if defined $dir;
-        %!env = $env if defined $env;
+    submethod BUILD(:$dir = $*CWD, :%env = %*ENV) {
+        $!dir = $dir.IO.absolute.IO;
+        %!env = %env;  # A copy, so that .export doesn't change %*ENV
     }
 
-    #| Change the execution directory for commands run via this Shell instance.
-    method cd(IO() $path=$*HOME --> IO::Path:D) {
-        fail "Directory '$path' does not exist!" if !$path.d;
-        $!dir = $path.absolute.IO;
+    #| Change the execution directory for commands run via this shell.
+    #| A relative path is relative to the current execution directory.
+    method cd(IO() $path = $*HOME --> IO::Path:D) {
+        my $dir = $path.is-absolute ?? $path !! $!dir.add($path);
+        fail "Directory '$path' does not exist!" unless $dir.d;
+        $!dir = $dir.absolute.IO;
     }
 
+    #| Set environment variables for all subsequent commands run via this shell.
     method export(*%env-vars) {
         %!env ,= %env-vars;
     }
 
+    # Common command names that would otherwise resolve to a built-in method
+    # (on Mu, or provided by the Raku implementation itself) instead of
+    # reaching FALLBACK.
+    method basename(|c) { self.FALLBACK('basename', |c) }
+    method dirname (|c) { self.FALLBACK('dirname',  |c) }
+    method grep    (|c) { self.FALLBACK('grep',     |c) }
+    method head    (|c) { self.FALLBACK('head',     |c) }
+    method join    (|c) { self.FALLBACK('join',     |c) }
+    method readlink(|c) { self.FALLBACK('readlink', |c) }
+    method sort    (|c) { self.FALLBACK('sort',     |c) }
+    method split   (|c) { self.FALLBACK('split',    |c) }
+    method sum     (|c) { self.FALLBACK('sum',      |c) }
+    method tail    (|c) { self.FALLBACK('tail',     |c) }
+
     method FALLBACK(Str:D $path, *@args, *%envs) {
         my @redirects = @args.grep: Pair;
         @args = @args.grep(* !~~ Pair) if @redirects;
-        temp $*CWD = $!dir;
-        temp %*ENV = %!env, %envs;
-        Command.new($path, @args, :@redirects);
+        Command.new($path, @args, :@redirects, :envs(%(%!env, %envs)), :$!dir);
     }
 }
 
 
-multi sub shell(&block, Bool:D :$pipefail=True, |c --> Nil) is export {
+#| Run the block with a `CommandShell` as its topic. Options:
+#|
+#|   :pipefail  - (default True) a pipeline fails if any of its parts fails.
+#|   :dir       - initial execution directory for commands (default: $*CWD)
+#|   :env       - environment variables for commands (default: %*ENV)
+multi sub shell(&block, Bool:D :$pipefail = True, |c --> Nil) is export {
     my $*PIPEFAIL = $pipefail;
     sink block(CommandShell.new(|c));
 }
-sub pb(&block --> PipeBlock:D) is export { PipeBlock.new(&block) }
 
+#| Create a `PipeBlock` from a block so it can be used in a pipeline.
+#| Options: `:bin` (binary I/O), `:enc` (encoding), `:!chomp` (don't chomp lines).
+sub pb(&block, *%opts --> PipeBlock:D) is export { PipeBlock.new(&block, |%opts) }
+
+#| `a |> b |> c` connects the STDOUT of each part to the STDIN of the next.
+#| If the last operand is an `IO::Path`, the output is written to that file.
 sub infix:«|>»(*@operands) is assoc<list> is export {
     if @operands[*-1] ~~ IO::Path:D {
-        if @operands[*-2] ~~ Command:D {
-            my $path = @operands.pop;
-            @operands.push: @operands.pop.clone(redirects => :w(~$path));
-        } else {
-            die "Redirecting PipeBlock to files not supported, yet!";
-        }
+        my $path = @operands.pop;
+        my $last = @operands.pop;
+        @operands.append: redirect-stdout($last, $path);
     }
-    return @operands[0] if @operands == 1;
-    return Pipeline.new(@operands);
+    @operands == 1 ?? @operands[0] !! Pipeline.new(@operands)
 }
 
-sub infix:«|>>»(Command:D $cmd, IO::Path:D $path --> Command:D) is assoc<non> is tighter(&infix:«|>») is export {
-    if $cmd ~~ Pipeline:D {
-        die "Can't redirect (|>>) STDOUT of a pipeline! Please do so on the last command in the pipeline instead."
-    }
-    $cmd.clone(redirects => :a(~$path));
+#| `cmd <| 'file'.IO` redirects the STDIN of `cmd` (the first part, if it's a
+#| pipeline) from the file.
+sub infix:«<|»(Pipeable:D $p, IO::Path:D $path) is assoc<non> is tighter(&infix:«|>») is export {
+    redirect-stdin($p, $path)
 }
 
-sub infix:«<|»(Command:D $cmd, IO::Path:D $path --> Command:D) is assoc<non> is tighter(&infix:«|>») is export {
-    if $cmd ~~ Pipeline:D {
-        die "Can't redirect (|>) STDIN of a pipeline! Please do so on the first command in the pipeline instead."
-    }
-    $cmd.clone(redirects => :r(~$path));
+#| `cmd |>> 'file'.IO` appends the STDOUT of `cmd` (the last part, if it's a
+#| pipeline) to the file.
+sub infix:«|>>»(Pipeable:D $p, IO::Path:D $path) is assoc<non> is tighter(&infix:«|>») is export {
+    redirect-stdout($p, $path, :append)
 }
 
+sub redirect-stdin(Pipeable:D $p, IO::Path:D $path) {
+    given $p {
+        when Pipeline:D  { Pipeline.new(redirect-stdin(.parts[0], $path), |.parts[1..*]) }
+        when Command:D   { .clone(redirects => (|.redirects, :r(~$path))) }
+        when PipeBlock:D { Pipeline.new(file-reader($path), $_) }
+    }
+}
 
-multi sub postcircumfix:<{ }>(Command:D $cmd, $arg --> Command:D) is export { $cmd.clone(args => $arg) }
-multi sub postcircumfix:<{ }>(Command:D $cmd, @args --> Command:D) is export { $cmd.clone(args => @args) }
-multi sub postcircumfix:<{ }>(Pipeline:D $cmd, @args --> Command:D) is export { !!! }
+sub redirect-stdout(Pipeable:D $p, IO::Path:D $path, Bool :$append) {
+    given $p {
+        when Pipeline:D  { Pipeline.new(|.parts[0..*-2], redirect-stdout(.parts[*-1], $path, :$append)) }
+        when Command:D   { .clone(redirects => (|.redirects, ($append ?? :a(~$path) !! :w(~$path)))) }
+        when PipeBlock:D { Pipeline.new($_, file-writer($path, :$append)) }
+    }
+}
 
-
+#| `.ls<-l -a>` is the same as `.ls('-l', '-a')`; it appends to the command's arguments.
+multi sub postcircumfix:<{ }>(Command:D $cmd, Iterable:D \args --> Command:D) is export {
+    $cmd.clone(args => (|$cmd.args, |args.map(*.Str)))
+}
+multi sub postcircumfix:<{ }>(Command:D $cmd, \arg --> Command:D) is export {
+    $cmd.clone(args => (|$cmd.args, arg.Str))
+}
+multi sub postcircumfix:<{ }>(Pipeline:D $cmd, Iterable:D \args) is export { die "Can't add arguments to a pipeline!" }
+multi sub postcircumfix:<{ }>(Pipeline:D $cmd, \arg) is export { die "Can't add arguments to a pipeline!" }
 
 # vim: syntax=raku ft=raku

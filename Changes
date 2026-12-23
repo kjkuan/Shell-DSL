@@ -14,3 +14,31 @@ Revision history for Shell-DSL
 0.0.4:
     - Remove versioning and author info from individual modules.
     - Add revision history.
+
+0.1.0:
+    - Rewrite the pipe plumbing: every part of a pipeline, commands and blocks
+      alike, is now connected with plain OS pipes. This removes the dependency
+      on Fcntl (which needed a C compiler) and on Proc::Async internals, and
+      makes the module work on Raku++ (rakupp) as well as on Rakudo.
+    - A PipeBlock can now be piped to another PipeBlock, redirected to or from
+      a file, and be the last part of a captured pipeline.
+    - A PipeBlock writing to a pipe whose reader has exited is stopped with exit
+      status 141, like a process killed by SIGPIPE (previously this could hang).
+    - An exception thrown in a PipeBlock is rethrown once the pipeline finishes.
+    - &pb accepts the :bin, :enc and :chomp options of PipeBlock.new.
+    - Fix: a sunk `.run` ran the command twice.
+    - Fix: |>, |>> and <| discarded the command's other I/O redirections.
+    - Fix: (a |> b) |> c, and redirecting a parenthesized pipeline, now work.
+    - Fix: Pipeline.capture ignored :check.
+    - Fix: a relative .cd was resolved against the process' directory instead of
+      the shell's current directory.
+    - Fix: errors from pipe()/close() were silently ignored.
+    - Fix: .split, .sort, .head, .tail, .join ... etc. always run the command of
+      that name, regardless of the Raku implementation.
+    - .export and per-command environment variables no longer modify %*ENV, and
+      commands no longer temporarily change $*CWD / %*ENV of the process.
+    - `cmd<a b>` now appends to the command's arguments instead of replacing them.
+    - Redirection targets can be IO::Path objects.
+    - Internal environment variables are prefixed with SHELL_DSL_.
+    - Use "raku" instead of "perl" in META6.json; replace Travis CI with
+      GitHub Actions; remove the unused pipe-exec.raku and pipe-exec.sh.
