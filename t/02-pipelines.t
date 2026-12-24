@@ -26,6 +26,23 @@ shell :dir($tmp), {
         throws-like { .false.sink }, CommandError, 'sinking a failed command throws';
     }
 
+    subtest 'starting programs', {
+        my $*ERR = open('/dev/null', :w);  # Silence the "command not found" notes.
+        LEAVE $*ERR.close;
+
+        is .no-such-command-xyz.Numeric, 127, 'a missing command exits with 127';
+        my $p = .echo('x') |> .no-such-command-xyz;
+        my $ = $p.run;
+        is $p.parts».rc, (0, 127), '... also in a pipeline';
+        is .ls(:PATH</no/such/dir>).Numeric, 127, "commands are looked up in the command's PATH";
+
+        $tmp.add('hello.sh').spurt: "#!/bin/sh\necho hello\n";
+        $tmp.add('hello.sh').chmod: 0o755;
+        is ."./hello.sh"(), 'hello', 'a relative program path is relative to the current dir';
+        $tmp.add('plain.txt').spurt: "not a program\n";
+        is ."./plain.txt"().Numeric, 126, 'a non-executable file exits with 126';
+    }
+
     subtest 'directories and environment', {
         .mkdir('sub');
         .cd('sub');

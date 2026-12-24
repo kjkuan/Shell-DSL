@@ -13,11 +13,10 @@ form a pipeline easily.
 B<NOTE:> This module is not thread-safe: pipes are created as ordinary, inheritable
 file descriptors, so commands spawned concurrently from other threads may inherit them.
 
-B<Caveat:> It works on Linux. It doesn't work on macOS yet: pipelines pass pipe file
-descriptors to child processes by inheritance, which the process spawning library used
-by Rakudo (libuv) doesn't allow there. Although an implementation detail, this module
-currently depends on Bash to connect the pipes and to set up user specified I/O
-redirections for sub processes.
+B<Caveat:> It's tested on Linux, and should work on other Unix-like systems whose C
+library has C<posix_spawn_file_actions_addchdir_np> (glibc 2.29+, musl 1.1.24+, macOS
+10.15+). Commands are started with C<posix_spawn(3)> through NativeCall; no shell or
+compiler is needed.
 
 =SYNOPSIS
 =begin code :lang<raku>
@@ -62,6 +61,7 @@ This library is free software; you can redistribute it and/or modify it under th
 #  - allow I/O redirection overrides when calling .run and .capture ?
 
 use IO::PipeFD;
+use Shell::DSL::Spawn;
 
 class Command   { ... }
 class Pipeline  { ... }
@@ -83,9 +83,6 @@ class CommandError is Exception is export {
 # The status a process killed by SIGPIPE would have. A PipeBlock that tries to
 # write to a pipe whose reader has gone away gets this as its exit status.
 my constant SIGPIPE-STATUS = 128 + 13;
-
-# Environment variables used to pass instructions to cmd-exec.sh.
-my constant WRAPPER-VARS = <SHELL_DSL_STDIN SHELL_DSL_STDOUT SHELL_DSL_CLOSE SHELL_DSL_REDIRECTS>;
 
 #| A `Command:D` captures all the info (path, arguments, environment variables..., etc.)
 #| needed to execute an external command. A command's PID and exit status are also
@@ -112,13 +109,13 @@ class Command does Callable is export {
     has Int $!rc;                  # Exit code (or 128 + signal number) of the run.
     has Int $.pid;                 # Process ID of the run.
     has Pipeline $.pipeline;       #= The Pipeline instance this command is part of.
-    has Proc::Async $!proc;
+    has Bool $!started = False;
 
     method new(*@ (Str:D() $path, *@args), :@redirects = (), :%envs = %*ENV, :$dir = $*CWD) {
         self.bless(:$path, :args(@args».Str), :@redirects, :envs(%envs.Map), :dir($dir.IO));
     }
 
-    method !reset(--> Nil) { $!rc = Int; $!pid = Int; $!pipeline = Pipeline; $!proc = Proc::Async }
+    method !reset(--> Nil) { $!rc = Int; $!pid = Int; $!pipeline = Pipeline; $!started = False }
     method clone(*%_ --> Command:D) {
         my $clone := callwith(|%_);
         $clone!reset;
@@ -183,36 +180,38 @@ class Command does Callable is export {
     method add-to-pipeline(Pipeline:D $p --> Nil) { $!pipeline = $p }
 
     # Protected implementation detail; do not use.
-    # Spawn the command with its stdin / stdout connected to the given FDs, and
-    # return a promise that's kept once the command exits.
+    # Start the command with its stdin / stdout connected to the given FDs,
+    # closing the FDs in @close in the child, and return a promise that's kept
+    # once the command exits.
     method spawn(Int :$stdin, Int :$stdout, :@close --> Promise:D) {
-        my %env = %!envs;
-        %env{WRAPPER-VARS}:delete;  # In case we are run by Shell::DSL ourselves.
-        %env<SHELL_DSL_STDIN>     = $stdin  with $stdin;
-        %env<SHELL_DSL_STDOUT>    = $stdout with $stdout;
-        %env<SHELL_DSL_CLOSE>     = @close.join(' ') if @close;
-        %env<SHELL_DSL_REDIRECTS> = translate-redirects(@!redirects) if @!redirects;
+        my @actions;
+        @actions.push: ('dup2', $stdin,  0) with $stdin;
+        @actions.push: ('dup2', $stdout, 1) with $stdout;
+        @actions.push: ('close', $_) for @close.grep(* > 2);
+        @actions.append: redirect-actions(@!redirects);  # After the pipes, as in a shell.
 
-        # The bash wrapper is only needed when there's I/O to set up.
-        my $wrap = $stdin.defined || $stdout.defined || @close || @!redirects;
-        $!proc = Proc::Async.new(|($wrap ?? ('bash', cmd-exec()) !! Empty), $!path, |@!args);
-        my $done = $!proc.start(:ENV(%env), :cwd($!dir));
-        $done.then: -> $p {
-            if $p.status ~~ Kept {
-                my $proc = $p.result;
-                $!pid = $proc.pid;
-                $!rc  = $proc.signal ?? 128 + $proc.signal !! $proc.exitcode;
-            } else {
-                $!rc = 127;  # Failed to spawn.
+        $!started = True;
+        my $program = find-program($!path, %!envs<PATH>, $!dir);
+        without $program {
+            note "Shell::DSL: $!path: command not found";
+            $!rc = 127;
+            return Promise.kept;
+        }
+        $!pid = spawn-process($program, ($!path, |@!args), :env(%!envs), :$!dir, :@actions);
+        CATCH {
+            when X::Shell::DSL::Spawn {
+                note "Shell::DSL: {.message}";
+                $!rc = .status;
+                return Promise.kept;
             }
+        }
+        wait-process($!pid).then: -> $p {
+            my ($code, $signal) = $p.result;
+            $!rc = $signal ?? 128 + $signal !! $code;
         }
     }
 
-    # Protected implementation detail; do not use.
-    method ready(--> Promise:D) { $!proc.ready }
-
-    # Protected implementation detail; do not use.
-    method started(--> Bool:D) { $!proc.defined }
+    method started(--> Bool:D) { $!started }
 ## ---------------------------------------------------------------------------
 }
 
@@ -400,10 +399,10 @@ class PipeBlock is export {
 # part's stdout is connected to the next part's stdin with an OS pipe. The
 # first part reads from our stdin and the last part writes to our stdout.
 #
-# Commands are run via a small bash wrapper (cmd-exec.sh), which knows how to
-# take the pipe FDs we pass it via environment variables, set up the I/O
-# redirections, and then exec the real command. PipeBlocks read from / write
-# to the pipe FDs directly, in a thread of their own.
+# Commands are started with posix_spawn(3) (see Shell::DSL::Spawn), which
+# connects them to the pipes, closes the FDs they shouldn't inherit, and sets
+# up their I/O redirections. PipeBlocks read from / write to the pipe FDs
+# directly, in a thread of their own.
 #
 sub run-parts(*@parts --> Nil) {
     my @pipes = (make-pipe() for 1 ..^ @parts);  # @pipes[$i] connects @parts[$i] to @parts[$i+1]
@@ -429,7 +428,6 @@ sub run-parts(*@parts --> Nil) {
             @cmd-fds.append: (stdin-of($i), stdout-of($i)).grep(*.defined);
             @done.push: $part.spawn(:stdin(stdin-of($i)), :stdout(stdout-of($i)), :close(@all-fds));
         }
-        await @parts.grep(Command)».ready;
     }
     for @parts.kv -> $i, $part {
         next unless $part ~~ PipeBlock;
@@ -472,15 +470,8 @@ sub file-reader(IO::Path:D $path --> PipeBlock:D) {
     }
 }
 
-sub cmd-exec(--> Str:D) {
-    state $path = ~%?RESOURCES<cmd-exec.sh>.IO.absolute;
-}
-
-sub sh-quote(Str() $s --> Str:D) {
-    "'{$s.subst("'", Q/'\''/, :g)}'"
-}
-
-#| Translate a `Command`'s redirect notation to Bash's notation:
+#| Translate a `Command`'s redirect notation to the file actions of
+#| `spawn-process` (shown here in Bash's notation):
 #|
 #|   :w<file>  ⇒  >file       :w2<file>  ⇒  2>file      :w2(1)  ⇒  2>&1
 #|   :a<file>  ⇒  >>file      :a2<file>  ⇒  2>>file
@@ -488,26 +479,25 @@ sub sh-quote(Str() $s --> Str:D) {
 #|   :2to1     ⇒  2>&1        :2to      ⇒  2>&1
 #|
 #| A `Str` or `IO::Path` value is a file; an `Int` value is a file descriptor.
-sub translate-redirects(@redirects --> Str:D) {
-    my %ops = w => '>', a => '>>', r => '<';
+sub redirect-actions(@redirects --> List:D) {
     @redirects.map(-> $spec {
         my $match = $spec ~~ Pair:D && $spec.key ~~ /^ (w|a|r|to) (\d*) $/
             or die "Invalid I/O redirection spec: {$spec.raku}";
         my ($kind, $n, $value) = ~$match[0], ~$match[1], $spec.value;
         if $kind eq 'to' {
             die "Invalid I/O redirection spec: {$spec.raku}" unless $value ~~ Int:D;
-            "{+$value}>&{$n || 1}"
+            ('dup2', +($n || 1), +$value)
         } else {
-            my $fd = $n || ($kind eq 'r' ?? 0 !! 1);
+            my $fd = +($n || ($kind eq 'r' ?? 0 !! 1));
             if $value ~~ Str:D | IO::Path:D {
-                $fd ~ %ops{$kind} ~ sh-quote(~$value)
+                ('open', $fd, ~$value, $kind)
             } elsif $value ~~ Int:D && $kind ne 'a' {
-                $fd ~ %ops{$kind} ~ '&' ~ +$value
+                ('dup2', +$value, $fd)
             } else {
                 die "Invalid I/O redirection spec: {$spec.raku}"
             }
         }
-    }).join(' ')
+    }).List
 }
 
 

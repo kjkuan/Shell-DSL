@@ -52,11 +52,11 @@ shell {
 
     # Evaluating a command in a string context runs and returns the captured
     # standard output.
-    .echo('hello') eq 'hello';
+    say .echo('hello') eq 'hello';      # True
 
     # Also note that capturing, by default, chomps the trailing newline.
     # To keep the trailing newline:
-    .echo('hello').(:!chomp) eq "hello\n";
+    say .echo('hello').(:!chomp) eq "hello\n";  # True
 
     # To capture the STDERR, you can redirect it to STDOUT like this:
     say .bash(«-c 'echo hello >&2'», (:2to1)).();

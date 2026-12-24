@@ -11,11 +11,10 @@
   "raku": "6.d",
   "provides": {
     "IO::PipeFD": "lib/IO/PipeFD.rakumod",
-    "Shell::DSL": "lib/Shell/DSL.rakumod"
+    "Shell::DSL": "lib/Shell/DSL.rakumod",
+    "Shell::DSL::Spawn": "lib/Shell/DSL/Spawn.rakumod"
   },
-  "resources": [
-    "cmd-exec.sh"
-  ],
+  "resources": [],
   "source-url": "https://github.com/kjkuan/Shell-DSL.git",
   "tags": [
     "shell",

@@ -17,9 +17,15 @@ Revision history for Shell-DSL
 
 0.1.0:
     - Rewrite the pipe plumbing: every part of a pipeline, commands and blocks
-      alike, is now connected with plain OS pipes. This removes the dependency
-      on Fcntl (which needed a C compiler) and on Proc::Async internals, and
-      makes the module work on Raku++ (rakupp) as well as on Rakudo.
+      alike, is now connected with plain OS pipes, and commands are started
+      with posix_spawn(3) through NativeCall (new module Shell::DSL::Spawn)
+      instead of through a Bash wrapper script with Proc::Async. This removes
+      the dependencies on Bash and on Fcntl (which needed a C compiler), saves
+      a process per command, and makes the module work on Raku++ (rakupp) as
+      well as on Rakudo.
+    - A missing command exits with 127, and a non-executable one with 126, as
+      in a shell (standalone commands used to throw instead). Commands are
+      looked up in their own PATH.
     - A PipeBlock can now be piped to another PipeBlock, redirected to or from
       a file, and be the last part of a captured pipeline.
     - A PipeBlock writing to a pipe whose reader has exited is stopped with exit
@@ -41,7 +47,5 @@ Revision history for Shell-DSL
       commands no longer temporarily change $*CWD / %*ENV of the process.
     - `cmd<a b>` now appends to the command's arguments instead of replacing them.
     - Redirection targets can be IO::Path objects.
-    - Internal environment variables are prefixed with SHELL_DSL_.
     - Use "raku" instead of "perl" in META6.json; replace Travis CI with
-      GitHub Actions (Linux only: macOS isn't supported, see the README);
-      remove the unused pipe-exec.raku and pipe-exec.sh.
+      GitHub Actions; remove the unused resource scripts.
