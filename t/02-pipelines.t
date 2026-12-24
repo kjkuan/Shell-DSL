@@ -31,7 +31,8 @@ shell :dir($tmp), {
         LEAVE $*ERR.close;
 
         is .no-such-command-xyz.Numeric, 127, 'a missing command exits with 127';
-        my $p = .echo('x') |> .no-such-command-xyz;
+        # (Not `echo`: it may get SIGPIPE, since the missing command never reads.)
+        my $p = .true |> .no-such-command-xyz;
         my $ = $p.run;
         is $p.parts».rc, (0, 127), '... also in a pipeline';
         is .ls(:PATH</no/such/dir>).Numeric, 127, "commands are looked up in the command's PATH";
