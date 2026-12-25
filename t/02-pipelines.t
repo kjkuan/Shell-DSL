@@ -2,7 +2,8 @@ use v6.d;
 use Test;
 use Shell::DSL;
 
-my $tmp = $*TMPDIR.add("shell-dsl-test-$*PID-{(^10**9).pick}");
+# Resolved, since `pwd` prints the physical path (on macOS, $*TMPDIR is under a symlink).
+my $tmp = $*TMPDIR.resolve.add("shell-dsl-test-$*PID-{(^10**9).pick}");
 $tmp.mkdir;
 LEAVE { run 'rm', '-rf', ~$tmp if $tmp.e }
 

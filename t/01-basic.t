@@ -44,7 +44,7 @@ shell {
     for $name xx 5 Z~ 1..5 -> $file {
         .touch: $file;
     }
-    is .ls('-la') |> .grep($name) |> .wc('-l'), 6;
+    is (.ls('-la') |> .grep($name) |> .wc('-l')).capture.Int, 6;  # .Int: macOS's wc pads its output.
 
     my $last-line;
     ok .ls('-la') |> .grep($name) |> pb({
