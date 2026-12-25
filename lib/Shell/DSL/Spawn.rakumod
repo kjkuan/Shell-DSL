@@ -101,14 +101,11 @@ sub spawn-process(Str:D $program, @argv, :%env, IO::Path:D :$dir, :@actions --> 
 
     # First, so that relative paths in the actions are relative to $dir.
     fa-chdir($fa, ~$dir) == 0 or die 'posix_spawn_file_actions_addchdir_np failed';
-    # NOTE: Arguments are passed to the native subs one by one, as Ints: under
-    # Raku++ 5.12.0, slipping them in (|@args) can pass wrong values.
-    for @actions -> $action {
-        my $op = $action[0];
+    for @actions -> ($op, *@args) {
         my $rc = do given $op {
-            when 'dup2'  { fa-dup2($fa, $action[1].Int, $action[2].Int) }
-            when 'close' { fa-close($fa, $action[1].Int) }
-            when 'open'  { fa-open($fa, $action[1].Int, ~$action[2], open-flags($action[3]), 0o666) }
+            when 'dup2'  { fa-dup2($fa, |@args) }
+            when 'close' { fa-close($fa, |@args) }
+            when 'open'  { my ($fd, $path, $mode) = @args; fa-open($fa, $fd, ~$path, open-flags($mode), 0o666) }
             default      { die "Invalid file action: $op" }
         };
         $rc == 0 or die "posix_spawn_file_actions_add$op failed: {c-strerror($rc)}";

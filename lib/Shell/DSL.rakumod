@@ -508,13 +508,10 @@ class CommandShell is Mu is export {
     # We inherit from Mu rather than the implicit Any so that more method names are
     # available via the FALLBACK mechanism. Particularly, 'grep' can be fallback on.
 
-    has IO::Path $.dir;  #= Directory commands are run from.
-    has Str:D    %.env;  #= Environment variables for commands.
+    has IO()     $.dir = $*CWD;  #= Directory commands are run from.
+    has Str:D    %.env = %*ENV;  #= Environment variables for commands (a copy).
 
-    submethod BUILD(:$dir = $*CWD, :%env = %*ENV) {
-        $!dir = $dir.IO.absolute.IO;
-        %!env = %env;  # A copy, so that .export doesn't change %*ENV
-    }
+    submethod TWEAK { $!dir = $!dir.IO.absolute.IO }
 
     #| Change the execution directory for commands run via this shell.
     #| A relative path is relative to the current execution directory.
@@ -529,19 +526,8 @@ class CommandShell is Mu is export {
         %!env ,= %env-vars;
     }
 
-    # Common command names that would otherwise resolve to a built-in method
-    # (on Mu, or provided by the Raku implementation itself) instead of
-    # reaching FALLBACK.
-    method basename(|c) { self.FALLBACK('basename', |c) }
-    method dirname (|c) { self.FALLBACK('dirname',  |c) }
-    method grep    (|c) { self.FALLBACK('grep',     |c) }
-    method head    (|c) { self.FALLBACK('head',     |c) }
-    method join    (|c) { self.FALLBACK('join',     |c) }
-    method readlink(|c) { self.FALLBACK('readlink', |c) }
-    method sort    (|c) { self.FALLBACK('sort',     |c) }
-    method split   (|c) { self.FALLBACK('split',    |c) }
-    method sum     (|c) { self.FALLBACK('sum',      |c) }
-    method tail    (|c) { self.FALLBACK('tail',     |c) }
+    # Mu has a `split` method, which would otherwise be called instead of FALLBACK.
+    method split(|c) { self.FALLBACK('split', |c) }
 
     method FALLBACK(Str:D $path, *@args, *%envs) {
         my @redirects = @args.grep: Pair;
