@@ -72,17 +72,11 @@ shell :!pipefail, { ... }                 # Only the last part of a pipeline cou
 
 RAKU++ (rakupp)
 ================
-The module works on [Raku++](https://raku.online) as well as on Rakudo,
-but as of Raku++ 5.11.0, some of the syntax it relies on doesn't work there:
+The module works on [Raku++](https://raku.online) as well as on Rakudo, and
+its test suite passes on both. As of Raku++ 5.13.0, one difference remains:
 
-* Imported operators whose names start with `|` or `<` aren't recognized.
-  A workaround is to re-bind them right after the `use` (this loses their
-  precedence, so parenthesize `|>>` and `<|` expressions):
-
-  ```raku
-  use Shell::DSL;
-  my &infix:«|>» := &infix:«|>»; my &infix:«|>>» := &infix:«|>>»; my &infix:«<|» := &infix:«<|»;
-  ```
-* A pipeline used as a statement isn't run (its result isn't sunk); call
-  `.run` or `.sink` on it explicitly.
-* `.ls<-l>` doesn't add arguments; use `.ls('-l')` instead.
+* A command built with a subscript (`.ls<-l -a>`, `.ls{'-l'}`, `.ls«-l»`) is
+  not run when it's used as a statement on its own, because the result isn't
+  sunk ([ash/rakupp#384](https://github.com/ash/rakupp/issues/384)). Write
+  `.ls('-l', '-a')` or `.ls: <-l -a>` instead, or run it explicitly
+  (`.ls<-l -a>.sink`).
