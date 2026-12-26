@@ -13,8 +13,8 @@ be connected to form a pipeline easily.
 inheritable file descriptors, so commands spawned concurrently from other
 threads may inherit them.
 
-**Caveat:** It's tested on Linux, and should work on other Unix-like systems
-whose C library has `posix_spawn_file_actions_addchdir_np` (glibc 2.29+,
+**Caveat:** It's tested on Linux and macOS, and should work on other Unix-like
+systems whose C library has `posix_spawn_file_actions_addchdir_np` (glibc 2.29+,
 musl 1.1.24+, macOS 10.15+). Commands are started with `posix_spawn(3)`
 through NativeCall; no shell or compiler is needed.
 

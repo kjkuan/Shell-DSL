@@ -48,4 +48,4 @@ Revision history for Shell-DSL
     - `cmd<a b>` now appends to the command's arguments instead of replacing them.
     - Redirection targets can be IO::Path objects.
     - Use "raku" instead of "perl" in META6.json; replace Travis CI with
-      GitHub Actions; remove the unused resource scripts.
+      GitHub Actions (Linux and macOS); remove the unused resource scripts.
