@@ -9,9 +9,9 @@ external commands (without shell's interpretation) and redirecting their I/O's.
 A command's standard output can be captured, and commands (and Raku blocks) can
 be connected to form a pipeline easily.
 
-**NOTE:** This module is not thread-safe: pipes are created as ordinary,
-inheritable file descriptors, so commands spawned concurrently from other
-threads may inherit them.
+Commands and pipelines can be run concurrently, e.g. in `start` blocks. Note
+that a `start` block doesn't sink its last statement, so run the command
+explicitly there (`.run`, `.capture`, ...).
 
 **Caveat:** It's tested on Linux and macOS, and should work on other Unix-like
 systems whose C library has `posix_spawn_file_actions_addchdir_np` (glibc 2.29+,

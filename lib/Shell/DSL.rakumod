@@ -10,8 +10,9 @@ commands (without shell's interpretation) and redirecting their I/O's. A command
 standard output can be captured, and commands (and Raku blocks) can be connected to
 form a pipeline easily.
 
-B<NOTE:> This module is not thread-safe: pipes are created as ordinary, inheritable
-file descriptors, so commands spawned concurrently from other threads may inherit them.
+Commands and pipelines can be run concurrently, e.g. in C<start> blocks. Note that a
+C<start> block doesn't sink its last statement, so run the command explicitly there
+(C<.run>, C<.capture>, ...).
 
 B<Caveat:> It's tested on Linux and macOS, and should work on other Unix-like systems
 whose C library has C<posix_spawn_file_actions_addchdir_np> (glibc 2.29+, musl 1.1.24+, macOS
@@ -180,14 +181,12 @@ class Command does Callable is export {
     method add-to-pipeline(Pipeline:D $p --> Nil) { $!pipeline = $p }
 
     # Protected implementation detail; do not use.
-    # Start the command with its stdin / stdout connected to the given FDs,
-    # closing the FDs in @close in the child, and return a promise that's kept
-    # once the command exits.
-    method spawn(Int :$stdin, Int :$stdout, :@close --> Promise:D) {
+    # Start the command with its stdin / stdout connected to the given FDs, and
+    # return a promise that's kept once the command exits.
+    method spawn(Int :$stdin, Int :$stdout --> Promise:D) {
         my @actions;
         @actions.push: ('dup2', $stdin,  0) with $stdin;
         @actions.push: ('dup2', $stdout, 1) with $stdout;
-        @actions.push: ('close', $_) for @close.grep(* > 2);
         @actions.append: redirect-actions(@!redirects);  # After the pipes, as in a shell.
 
         $!started = True;
@@ -404,21 +403,22 @@ class PipeBlock is export {
 # up their I/O redirections. PipeBlocks read from / write to the pipe FDs
 # directly, in a thread of their own.
 #
+# Held while creating pipes and while spawning a command, so that a command
+# spawned from one thread never inherits the pipes of a pipeline being set up
+# on another: every pipe end is close-on-exec before any spawn can see it, and
+# each child gets only the ends `dup2`ed onto its stdin/stdout.
+my $spawn-lock = Lock.new;
+
 sub run-parts(*@parts --> Nil) {
-    my @pipes = (make-pipe() for 1 ..^ @parts);  # @pipes[$i] connects @parts[$i] to @parts[$i+1]
-    my @all-fds = @pipes.map(*.Slip);
+    # @pipes[$i] connects @parts[$i] to @parts[$i+1]
+    my @pipes = $spawn-lock.protect: {
+        (1 ..^ @parts).map({ my @p = make-pipe(); set-cloexec($_) for @p; @p.List }).List
+    };
     my sub stdin-of($i)  { $i > 0      ?? @pipes[$i - 1][0] !! Int }
     my sub stdout-of($i) { $i < @pipes ?? @pipes[$i][1]     !! Int }
 
-    # The FDs used in this process by PipeBlocks shouldn't leak to any child.
-    for @parts.kv -> $i, $part {
-        next unless $part ~~ PipeBlock;
-        set-cloexec($_) for (stdin-of($i), stdout-of($i)).grep(*.defined);
-    }
-
     # Start the commands first, then close their ends of the pipes in this
-    # process (otherwise they'd never see EOF), and only then start the blocks,
-    # so that commands run *by* the blocks don't inherit those FDs.
+    # process (otherwise they'd never see EOF), and only then start the blocks.
     my @done;
     my @cmd-fds;
     {
@@ -426,7 +426,7 @@ sub run-parts(*@parts --> Nil) {
         for @parts.kv -> $i, $part {
             next unless $part ~~ Command;
             @cmd-fds.append: (stdin-of($i), stdout-of($i)).grep(*.defined);
-            @done.push: $part.spawn(:stdin(stdin-of($i)), :stdout(stdout-of($i)), :close(@all-fds));
+            @done.push: $spawn-lock.protect: { $part.spawn(:stdin(stdin-of($i)), :stdout(stdout-of($i))) };
         }
     }
     for @parts.kv -> $i, $part {

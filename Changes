@@ -26,6 +26,9 @@ Revision history for Shell-DSL
     - A missing command exits with 127, and a non-executable one with 126, as
       in a shell (standalone commands used to throw instead). Commands are
       looked up in their own PATH.
+    - Commands and pipelines can be run concurrently from several threads
+      (e.g. in `start` blocks): pipe FDs are close-on-exec, so pipelines no
+      longer inherit each other's pipes and deadlock.
     - A PipeBlock can now be piped to another PipeBlock, redirected to or from
       a file, and be the last part of a captured pipeline.
     - A PipeBlock writing to a pipe whose reader has exited is stopped with exit

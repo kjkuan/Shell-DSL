@@ -119,6 +119,24 @@ shell :dir($tmp), {
         throws-like { (pb({ .put for 1..* }) |> .head('-2', (:w</dev/null>))).sink }, CommandError,
             '... which fails the pipeline with :pipefail';
     }
+
+    subtest 'concurrency', {
+        # Pipelines started on other threads must not inherit each other's pipes,
+        # or they can wait on each other forever.
+        my $sh = $_;
+        my @results;
+        my $all = start {
+            for ^5 {
+                @results.push: await (1..8).map: -> $i {
+                    start { ($sh.seq($i) |> pb({ .put for .lines }) |> $sh.cat |> $sh.wc('-l')).capture.Int }
+                }
+            }
+        }
+        await Promise.anyof($all, Promise.in(60));
+        ok $all.status ~~ Kept, 'pipelines run in parallel threads all finish'
+            or diag $all.status ~~ Broken ?? $all.cause !! 'timed out';
+        is-deeply @results, [(1..8).List xx 5], '... with the right output';
+    }
 }
 
 done-testing;
